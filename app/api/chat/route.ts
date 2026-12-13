@@ -1,8 +1,24 @@
 import { GoogleGenerativeAI } from "@google/generative-ai";
 import { NextResponse } from "next/server";
+import {
+  MODEL_NAME,
+  formatKoreanDate,
+  formatWon,
+  friendlyApiError,
+  generateWithRetry,
+  isValidDate,
+  todayInSeoul,
+} from "../../../lib/gemini";
+import {
+  CATEGORY_GUIDE,
+  categoryOf,
+  isCategory,
+  resolveCategory,
+  type Category,
+} from "../../../lib/categories";
+import { insertExpense, isMissingCategoryColumn } from "../../../lib/expenses";
 import { supabase } from "../../../lib/supabase";
 
-const MODEL_NAME = "gemini-3.8-flash";
 const PAGE_SIZE = 1000;
 const MAX_ROWS = 10000;
 
@@ -13,6 +29,7 @@ type Extracted = {
   date: string | null;
   amount: number | null;
   description: string | null;
+  category: Category | null;
   reply: string | null;
 };
 
@@ -20,38 +37,15 @@ type ExpenseRow = {
   date: string;
   amount: number;
   description: string;
+  category?: string | null;
 };
 
-/* ---------- 날짜 유틸 (한국 시간 기준) ---------- */
-
-function todayInSeoul() {
-  return new Intl.DateTimeFormat("en-CA", {
-    timeZone: "Asia/Seoul",
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-  }).format(new Date());
-}
+/* ---------- 날짜 유틸 ---------- */
 
 function shiftDate(value: string, days: number) {
   const d = new Date(`${value}T00:00:00Z`);
   d.setUTCDate(d.getUTCDate() + days);
   return d.toISOString().slice(0, 10);
-}
-
-function isValidDate(value: string) {
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
-  const parsed = new Date(`${value}T00:00:00Z`);
-  return !Number.isNaN(parsed.getTime()) && parsed.toISOString().slice(0, 10) === value;
-}
-
-function formatKoreanDate(value: string) {
-  const [, month, day] = value.split("-");
-  return `${Number(month)}월 ${Number(day)}일`;
-}
-
-function formatWon(amount: number) {
-  return new Intl.NumberFormat("ko-KR").format(amount);
 }
 
 function buildCalendarContext(today: string) {
@@ -103,63 +97,11 @@ function parseExtracted(text: string): Extracted | null {
         typeof raw.description === "string" && raw.description.trim()
           ? raw.description.trim()
           : null,
+      category: isCategory(raw.category) ? raw.category : null,
       reply: typeof raw.reply === "string" && raw.reply.trim() ? raw.reply.trim() : null,
     };
   } catch {
     return null;
-  }
-}
-
-/* ---------- 오류 처리 ---------- */
-
-function friendlyApiError(error: unknown) {
-  const message = error instanceof Error ? error.message : String(error);
-
-  if (/\b(401|403)\b|API key|permission/i.test(message)) {
-    return "Gemini API 키가 올바르지 않거나 권한이 없어요. GEMINI_API_KEY를 확인해 주세요.";
-  }
-  if (isDailyQuotaExceeded(error)) {
-    return "오늘 쓸 수 있는 AI 무료 사용량을 모두 사용했어요. 내일 다시 시도하거나 API 요금제를 확인해 주세요.";
-  }
-  if (/\b429\b|quota|rate/i.test(message)) {
-    return "요청이 너무 많아요. 잠시 후 다시 시도해 주세요.";
-  }
-  if (/\b(500|502|503|504)\b|high demand|overloaded|unavailable/i.test(message)) {
-    return "AI 서버가 지금 혼잡해요. 잠시 후 다시 시도해 주세요.";
-  }
-  if (/\b404\b|no longer available|not found/i.test(message)) {
-    return "AI 모델을 찾을 수 없어요. 모델 설정을 확인해 주세요.";
-  }
-  if (/fetch failed|network|ENOTFOUND|ECONNRESET|timeout/i.test(message)) {
-    return "AI 서버에 연결하지 못했어요. 네트워크 상태를 확인해 주세요.";
-  }
-  return "AI 응답을 가져오는 중 문제가 생겼어요. 잠시 후 다시 시도해 주세요.";
-}
-
-function isDailyQuotaExceeded(error: unknown) {
-  const message = error instanceof Error ? error.message : String(error);
-  return /PerDay|per day|requests per day/i.test(message);
-}
-
-function isRetryable(error: unknown) {
-  if (isDailyQuotaExceeded(error)) return false;
-  const message = error instanceof Error ? error.message : String(error);
-  return /\b(429|500|502|503|504)\b|high demand|overloaded/i.test(message);
-}
-
-async function generateWithRetry(
-  model: ReturnType<GoogleGenerativeAI["getGenerativeModel"]>,
-  prompt: string,
-) {
-  const delays = [2000, 5000];
-
-  for (let attempt = 0; ; attempt++) {
-    try {
-      return (await model.generateContent(prompt)).response.text();
-    } catch (error) {
-      if (attempt >= delays.length || !isRetryable(error)) throw error;
-      await new Promise((resolve) => setTimeout(resolve, delays[attempt]));
-    }
   }
 }
 
@@ -169,16 +111,23 @@ async function fetchAllExpenses(): Promise<ExpenseRow[]> {
   const rows: ExpenseRow[] = [];
 
   for (let from = 0; from < MAX_ROWS; from += PAGE_SIZE) {
-    const { data, error } = await supabase
-      .from("expenses")
-      .select("date, amount, description")
-      .order("date", { ascending: false })
-      .order("id", { ascending: false })
-      .range(from, from + PAGE_SIZE - 1);
+    const query = (columns: string) =>
+      supabase
+        .from("expenses")
+        .select(columns)
+        .order("date", { ascending: false })
+        .order("id", { ascending: false })
+        .range(from, from + PAGE_SIZE - 1);
+
+    let { data, error } = await query("date, amount, description, category");
+    if (isMissingCategoryColumn(error)) {
+      // category 컬럼을 아직 추가하지 않은 DB
+      ({ data, error } = await query("date, amount, description"));
+    }
 
     if (error) throw new Error(`SUPABASE: ${error.message}`);
 
-    const page = (data ?? []) as ExpenseRow[];
+    const page = (data ?? []) as unknown as ExpenseRow[];
     rows.push(...page);
     if (page.length < PAGE_SIZE) break;
   }
@@ -221,20 +170,20 @@ async function answerQuestion(
   });
 
   const dataLines = expenses
-    .map((item) => `${item.date} | ${item.amount} | ${item.description}`)
+    .map((item) => `${item.date} | ${item.amount} | ${item.description} | ${categoryOf(item)}`)
     .join("\n");
 
   const prompt = `[기준 날짜 정보 - 한국 시간]
 ${buildCalendarContext(today)}
 
-[지출 데이터] (총 ${expenses.length}건, 형식: 날짜 | 금액(원) | 내용, 최신순)
+[지출 데이터] (총 ${expenses.length}건, 형식: 날짜 | 금액(원) | 내용 | 분류, 최신순)
 ${dataLines}
 
 [답변 규칙]
 - 위 데이터에 있는 내용만 근거로 답하세요. 없는 내용을 지어내지 마세요.
 - "이번 달", "지난주", "어제" 등은 위 기준 날짜 정보의 범위를 사용하세요. 범위 경계(시작일·종료일)도 포함해서 계산합니다.
 - 합계는 해당하는 항목을 빠짐없이 더해 정확히 계산하세요.
-- "식비", "교통비"처럼 분류를 묻는 질문은 내용을 보고 해당 분류에 속하는 항목(예: 점심·커피·배달 → 식비, 택시·버스·지하철 → 교통비)을 묶어서 계산하세요.
+- "식비", "교통비"처럼 분류를 묻는 질문은 데이터의 분류 칸(식비·교통·쇼핑·문화·기타)을 기준으로 해당 항목을 묶어서 계산하세요.
 - 금액은 천 단위 쉼표와 "원"을 붙이세요. (예: 20,000원)
 - 해당 기간이나 분류의 기록이 없으면 "기록이 없어요"라고 솔직하게 알려주세요.
 - 말투는 자연스럽고 친근하게, 핵심 답을 먼저 말하고 필요하면 한 줄 정도 덧붙이세요. 전체 4문장 이내.
@@ -306,10 +255,12 @@ export async function POST(request: Request) {
 - date: YYYY-MM-DD. "오늘", "어제", "그저께", "지난주 금요일" 같은 표현은 오늘 날짜 기준으로 계산합니다. 날짜 표현이 전혀 없으면 ${today}. "예전에", "저번에"처럼 특정할 수 없으면 null. (expense일 때만)
 - amount: 원 단위 양의 정수. "2만 원"→20000, "1만5천원"→15000, "삼천원"→3000. 알 수 없으면 null.
 - description: 지출 내용을 짧은 한글 명사로 (예: "택시", "점심", "커피"). 알 수 없으면 null.
+- category: 지출 내용을 보고 아래 5개 중 정확히 하나를 고릅니다. (expense일 때만, 그 외에는 null)
+${CATEGORY_GUIDE}
 - reply: intent가 "chat"일 때만 가계부 비서로서 친근한 한국어 한두 문장으로 답합니다. 그 외에는 null.
 
 JSON 형식으로만 응답:
-{"intent":"expense","date":"YYYY-MM-DD","amount":20000,"description":"택시","reply":null}
+{"intent":"expense","date":"YYYY-MM-DD","amount":20000,"description":"택시","category":"교통","reply":null}
 
 사용자 메시지: ${message}`;
 
@@ -362,11 +313,13 @@ JSON 형식으로만 응답:
   }
 
   const finalDescription = description ?? "지출";
+  const category = resolveCategory(extracted.category, finalDescription);
 
-  const { error: insertError } = await supabase.from("expenses").insert({
+  const insertError = await insertExpense({
     date,
     amount: validAmount,
     description: finalDescription,
+    category,
   });
 
   if (insertError) {
@@ -378,8 +331,8 @@ JSON 형식으로만 응답:
   }
 
   return NextResponse.json({
-    reply: `${formatKoreanDate(date)} ${finalDescription} ${formatWon(validAmount)}원을 저장했어요!`,
+    reply: `${formatKoreanDate(date)} ${finalDescription} ${formatWon(validAmount)}원을 저장했어요! (${category})`,
     saved: true,
-    expense: { date, amount: validAmount, description: finalDescription },
+    expense: { date, amount: validAmount, description: finalDescription, category },
   });
 }
