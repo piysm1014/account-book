@@ -8,7 +8,7 @@ const outfit = Outfit({
 });
 
 const ibmPlexMono = IBM_Plex_Mono({
-  variable: "--font-mono",
+  variable: "--font-ibm-mono",
   subsets: ["latin"],
   weight: ["400", "500", "600"],
 });
@@ -20,8 +20,8 @@ const notoSansKr = Noto_Sans_KR({
 });
 
 export const metadata: Metadata = {
-  title: "나의 AI 가계부",
-  description: "간단하게 지출을 기록하는 AI 가계부",
+  title: "AI 가계부 챗봇",
+  description: "대화로 지출을 기록하는 AI 가계부",
 };
 
 export const viewport: Viewport = {
